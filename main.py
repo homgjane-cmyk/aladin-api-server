@@ -25,6 +25,7 @@ import requests
 from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 
 # ============================================================
@@ -62,6 +63,10 @@ YES24_API_BASE = "https://apis.yes24.com/v1"
 # YES24 검색 결과가 부족할 때만 보조 검색
 KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY", "").strip()
 KAKAO_BOOK_API_URL = "https://dapi.kakao.com/v3/search/book"
+
+# Gemini AI 프록시 (책 추천 / OCR 필사)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -113,6 +118,7 @@ def read_root():
         "aladinApiActive": can_use_aladin_api(),
         "yes24Configured": bool(YES24_API_KEY),
         "kakaoConfigured": bool(KAKAO_REST_API_KEY),
+        "geminiConfigured": bool(GEMINI_API_KEY),
         "searchProvider": current_search_provider(),
         "imageProvider": "Aladin web (front/spine/back)",
     }
@@ -126,6 +132,7 @@ def keep_awake():
         "aladinApiEndDate": get_aladin_end_date().isoformat(),
         "yes24Configured": bool(YES24_API_KEY),
         "kakaoConfigured": bool(KAKAO_REST_API_KEY),
+        "geminiConfigured": bool(GEMINI_API_KEY),
         "searchProvider": current_search_provider(),
     }
 
@@ -1995,3 +2002,121 @@ def get_book_images(
     )
 
     return images
+
+
+# ============================================================
+# Gemini AI Proxy (Book recommendation & OCR)
+# ============================================================
+
+
+class AiRecommendRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=60000)
+    model: str = "gemini-3.5-flash-lite"
+    temperature: float = Field(0.85, ge=0.0, le=2.0)
+    responseMimeType: Optional[str] = "application/json"
+
+
+class AiOcrRequest(BaseModel):
+    imageBase64: str = Field(..., min_length=1, max_length=15_000_000)
+    mimeType: str = Field("image/jpeg", min_length=1, max_length=100)
+    prompt: Optional[str] = None
+    model: str = "gemini-3.5-flash"
+
+
+def call_gemini_generate_content(model: str, payload: dict) -> str:
+    if not GEMINI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="서버에 GEMINI_API_KEY가 설정되어 있지 않습니다.",
+        )
+
+    clean_model = (model or "").strip()
+    if not re.fullmatch(r"gemini-[a-zA-Z0-9.\-]+", clean_model):
+        raise HTTPException(status_code=400, detail="유효하지 않은 Gemini 모델입니다.")
+
+    url = f"{GEMINI_API_BASE}/{clean_model}:generateContent"
+    try:
+        response = requests.post(
+            url,
+            params={"key": GEMINI_API_KEY},
+            json=payload,
+            timeout=(10, 60),
+        )
+    except requests.RequestException as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Gemini API 연결에 실패했습니다: {error}",
+        )
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+
+    if response.status_code >= 400:
+        err_msg = (
+            data.get("error", {}).get("message")
+            or f"Gemini API 오류 ({response.status_code})"
+        )
+        status_code = 502 if response.status_code >= 500 else response.status_code
+        raise HTTPException(status_code=status_code, detail=err_msg)
+
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini API 응답에 결과가 없습니다.",
+        )
+
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text = "".join(
+        part.get("text", "") for part in parts if isinstance(part, dict)
+    ).strip()
+    if not text:
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini API 응답 텍스트가 비어 있습니다.",
+        )
+
+    return text
+
+
+@app.post("/api/ai/recommend")
+def proxy_ai_recommend(body: AiRecommendRequest):
+    generation_config = {"temperature": body.temperature}
+    if body.responseMimeType:
+        generation_config["responseMimeType"] = body.responseMimeType
+
+    payload = {
+        "contents": [{"parts": [{"text": body.prompt}]}],
+        "generationConfig": generation_config,
+    }
+    text = call_gemini_generate_content(body.model, payload)
+    return {"text": text}
+
+
+@app.post("/api/ai/ocr")
+def proxy_ai_ocr(body: AiOcrRequest):
+    default_prompt = (
+        "이 이미지에 있는 텍스트를 정확하게 추출해줘. "
+        "책의 본문 내용만 마크다운 기호나 추가 설명 없이 출력하고, 줄바꿈을 자연스럽게 유지할 것."
+    )
+    prompt_text = (body.prompt or "").strip() or default_prompt
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt_text},
+                    {
+                        "inline_data": {
+                            "mime_type": body.mimeType,
+                            "data": body.imageBase64,
+                        }
+                    },
+                ]
+            }
+        ]
+    }
+    text = call_gemini_generate_content(body.model, payload)
+    return {"text": text}
