@@ -618,7 +618,104 @@ def yes24_detail(
     if not items:
         return None
 
-    return normalize_yes24_book(items[0])
+    normalized = normalize_yes24_book(items[0])
+    if normalized:
+        enrich_yes24_description(normalized)
+    return normalized
+
+
+def extract_yes24_section_text(section) -> str:
+    if not section:
+        return ""
+
+    top = section.select_one(".infoWrap_txtTop")
+    inner = (
+        section.select_one("textarea.txtContentText")
+        or section.select_one(".infoWrap_txtInner")
+        or section.select_one(".infoWrap_txt")
+    )
+
+    parts = []
+    top_text = clean_text(top.get_text("\n", strip=True)) if top else ""
+    body_text = ""
+
+    if inner:
+        raw_html = inner.decode_contents() if inner.name != "textarea" else inner.get_text()
+        sub = BeautifulSoup(raw_html, "html.parser")
+        for br in sub.find_all("br"):
+            br.replace_with("\n")
+        body_text = clean_text(sub.get_text())
+
+    if top_text and not body_text.startswith(top_text):
+        parts.append(top_text)
+    if body_text:
+        parts.append(body_text)
+
+    return clean_text("\n\n".join(parts))
+
+
+def fetch_yes24_full_introduction(link: str, yes24_item_id=None) -> str:
+    target_url = (link or "").strip()
+    if not target_url and yes24_item_id:
+        target_url = f"https://www.yes24.com/product/goods/{yes24_item_id}"
+    if not target_url:
+        return ""
+
+    try:
+        response = requests.get(
+            target_url,
+            headers={**DEFAULT_HEADERS, "Referer": "https://www.yes24.com/"},
+            timeout=(4, 8),
+        )
+        if response.status_code != 200:
+            return ""
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        intro_text = extract_yes24_section_text(soup.select_one("#infoset_introduce"))
+        if intro_text:
+            return intro_text
+
+        return extract_yes24_section_text(soup.select_one("#infoset_pubReview"))
+    except Exception as error:
+        print("[YES24] Full introduction fetch failed:", error)
+        return ""
+
+
+def enrich_yes24_description(book: dict) -> None:
+    sub_info = book.get("subInfo") or {}
+    current_desc = (
+        sub_info.get("fulldescription")
+        or book.get("description")
+        or sub_info.get("story")
+        or ""
+    ).strip()
+
+    needs_full = (
+        not current_desc
+        or current_desc.endswith(("...", "…"))
+        or len(current_desc) <= 220
+    )
+    if not needs_full:
+        return
+
+    full_intro = fetch_yes24_full_introduction(
+        book.get("link") or "",
+        book.get("yes24ItemId"),
+    )
+    if not full_intro:
+        return
+
+    if (
+        not current_desc
+        or current_desc.endswith(("...", "…"))
+        or len(full_intro) > len(current_desc)
+    ):
+        book["description"] = full_intro
+        sub_info["story"] = full_intro
+        sub_info["fulldescription"] = full_intro
+        if not sub_info.get("fulldescription2"):
+            sub_info["fulldescription2"] = full_intro
+        book["subInfo"] = sub_info
 
 
 # ============================================================
